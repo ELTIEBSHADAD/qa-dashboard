@@ -1,36 +1,21 @@
-from sklearn.metrics import cohen_kappa_score
+"""Rule-based alerts with safe handling of empty/invalid datasets."""
+from stats_engine import calculate_statistics, calculate_agreement
 
-def check_alerts(df):
-    """
-    هذه الدالة تفحص البيانات وتُرجع قائمة بالتنبيهات.
-    """
+def check_alerts(df, kappa_threshold=0.80, agreement_threshold=0.90, accuracy_threshold=0.85):
+    if df is None or df.empty:
+        return [{"level": "warning", "message": "لا توجد بيانات كافية لإصدار تنبيهات."}]
     alerts = []
-    
-    # 1. حساب المؤشرات
-    agreement = (df['my_label'] == df['my_label_2']).mean()
-    kappa = cohen_kappa_score(df['my_label'], df['my_label_2'])
-    accuracy = (df['my_label'] == df['model_label']).mean()
-
-    # 2. القاعدة الأولى: إذا كان Kappa أقل من 0.80
-    if kappa < 0.80:
-        alerts.append({
-            "level": "error",
-            "message": f"⚠️ Cohen's Kappa منخفض ({kappa:.2f}). يجب مراجعة إرشادات التصنيف."
-        })
-
-    # 3. القاعدة الثانية: إذا كان الاتساق الذاتي أقل من 90%
-    if agreement < 0.90:
-        alerts.append({
-            "level": "warning",
-            "message": f"⚠️ الاتساق الذاتي أقل من 90% ({agreement:.1%}). قد تكون هناك حالات غامضة."
-        })
-
-    # 4. القاعدة الثالثة: إذا كانت دقة النموذج أقل من 85%
-    if accuracy < 0.85:
-        alerts.append({
-            "level": "warning",
-            "message": f"⚠️ دقة النموذج منخفضة ({accuracy:.1%}). يحتاج النموذج إلى تدريب إضافي."
-        })
-
-    # إذا لم تتحقق أي قاعدة، نرجع قائمة فارغة
+    try:
+        agreement = calculate_agreement(df)
+        stats = calculate_statistics(df)
+    except (ValueError, KeyError) as exc:
+        return [{"level": "error", "message": f"تعذر تحليل البيانات: {exc}"}]
+    if agreement["sample_size"] < 2 or stats["sample_size"] < 2:
+        alerts.append({"level": "warning", "message": "العينة صغيرة؛ تعامل مع المؤشرات بحذر."})
+    if agreement["kappa"] < kappa_threshold:
+        alerts.append({"level": "error", "message": f"Cohen's Kappa منخفض ({agreement['kappa']:.2f}). راجع إرشادات التصنيف."})
+    if agreement["agreement"] < agreement_threshold:
+        alerts.append({"level": "warning", "message": f"الاتساق أقل من {agreement_threshold:.0%} ({agreement['agreement']:.1%})."})
+    if stats["accuracy"] < accuracy_threshold:
+        alerts.append({"level": "warning", "message": f"دقة النموذج أقل من {accuracy_threshold:.0%} ({stats['accuracy']:.1%})."})
     return alerts

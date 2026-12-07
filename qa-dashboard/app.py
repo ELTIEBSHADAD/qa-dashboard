@@ -1,236 +1,194 @@
-import streamlit as st
+"""Streamlit dashboard for annotation quality monitoring."""
+from pathlib import Path
+import json
 import pandas as pd
 import plotly.express as px
-from sklearn.metrics import cohen_kappa_score, accuracy_score, confusion_matrix
+import streamlit as st
+from stats_engine import calculate_statistics, calculate_agreement, validate_dataframe, safe_kappa
 from alert_engine import check_alerts
-import os
-from stats_engine import calculate_statistics
 from llm_classifier import classify_with_llm, extract_aspects_with_llm
 from peer_review_engine import simulate_and_evaluate_peers
 from benchmark_engine import benchmark_models
-import numpy as np
 
-# ==========================================
-# 1. قراءة البيانات (مع المسار الديناميكي)
-# ==========================================
-dir_name = os.path.abspath(os.path.dirname(__file__))
-csv_path = os.path.join(dir_name, 'annotations.csv')
-df = pd.read_csv(csv_path)
-df['date'] = pd.to_datetime(df['date'])
+st.set_page_config(page_title="AI QA Dashboard", page_icon="📊", layout="wide")
+st.title("📊 AI QA Dashboard")
+st.caption("Annotation quality monitoring • Human agreement • Model evaluation")
 
-# ==========================================
-# 2. إعدادات الصفحة
-# ==========================================
-st.set_page_config(page_title="QA Dashboard", page_icon="📊", layout="wide")
-st.title("📊 QA Dashboard - Quality Monitoring")
 
-# ==========================================
-# 3. الفلاتر التفاعلية
-# ==========================================
-st.sidebar.header("🔍 تصفية البيانات (Filters)")
-all_labels = df['my_label'].unique().tolist()
-selected_labels = st.sidebar.multiselect("اختر التصنيفات:", options=all_labels, default=all_labels)
-min_date = df['date'].min().date()
-max_date = df['date'].max().date()
-selected_date = st.sidebar.date_input("اختر الفترة الزمنية:", value=(min_date, max_date), min_value=min_date, max_value=max_date)
+@st.cache_data(show_spinner=False)
+def load_data(file_bytes):
+    if file_bytes is not None:
+        import io
+        return pd.read_csv(io.BytesIO(file_bytes))
+    return pd.read_csv(Path(__file__).with_name("annotations.csv"))
 
-if len(selected_labels) > 0 and len(selected_date) == 2:
-    start_date, end_date = selected_date
-    df = df[(df['my_label'].isin(selected_labels)) & (df['date'].dt.date >= start_date) & (df['date'].dt.date <= end_date)]
 
-# ==========================================
-# 4. التنبيهات
-# ==========================================
-alerts = check_alerts(df)
-if alerts:
-    for alert in alerts:
-        if alert["level"] == "error":
-            st.error(alert["message"])
-        else:
-            st.warning(alert["message"])
+uploaded = st.sidebar.file_uploader("Upload annotation CSV", type=["csv"])
+try:
+    source_df = load_data(uploaded.getvalue() if uploaded else None)
+except Exception as exc:
+    st.error(f"Could not read CSV: {exc}")
+    st.stop()
+
+errors = validate_dataframe(source_df)
+if errors:
+    st.error("Invalid dataset: " + " | ".join(errors))
+    st.info("Required columns: my_label, my_label_2, model_label")
+    st.stop()
+
+if "date" in source_df.columns:
+    source_df["date"] = pd.to_datetime(source_df["date"], errors="coerce")
+
+st.sidebar.header("Filters")
+filtered = source_df.copy()
+labels = sorted(filtered["my_label"].dropna().astype(str).unique().tolist())
+chosen = st.sidebar.multiselect("Human labels", labels, default=labels)
+filtered = filtered[filtered["my_label"].astype(str).isin(chosen)]
+
+if "date" in filtered.columns and filtered["date"].notna().any():
+    dates = filtered["date"].dropna()
+    selected_range = st.sidebar.date_input(
+        "Date range", value=(dates.min().date(), dates.max().date()),
+        min_value=dates.min().date(), max_value=dates.max().date()
+    )
+    if isinstance(selected_range, (tuple, list)) and len(selected_range) == 2:
+        start_date, end_date = selected_range
+        filtered = filtered[filtered["date"].dt.date.between(start_date, end_date)]
+
+if filtered.empty:
+    st.warning("No records match the selected filters. Change the filters to continue.")
+    st.stop()
+
+alerts = check_alerts(filtered)
+for alert in alerts:
+    (st.error if alert.get("level") == "error" else st.warning)(alert.get("message", "Quality alert"))
+
+agreement = calculate_agreement(filtered)
+stats = calculate_statistics(filtered)
+model_pairs = filtered[["my_label", "model_label"]].dropna()
+model_kappa = safe_kappa(model_pairs["my_label"], model_pairs["model_label"]) if not model_pairs.empty else 0.0
+
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("Human agreement", f'{agreement["agreement"]:.1%}', help="Exact match between the two human annotation columns.")
+c2.metric("Model accuracy", f'{stats["accuracy"]:.1%}', help="Model label compared with my_label as reference.")
+c3.metric("Human Cohen's κ", f'{agreement["kappa"]:.2f}')
+c4.metric("Model Cohen's κ", f'{model_kappa:.2f}')
+st.caption(f'Model comparison sample: {stats["sample_size"]} records • Human agreement sample: {agreement["sample_size"]}')
+
+left, right = st.columns(2)
+with left:
+    st.subheader("Human label distribution")
+    counts = filtered["my_label"].value_counts().rename_axis("Label").reset_index(name="Count")
+    if not counts.empty:
+        st.plotly_chart(px.pie(counts, names="Label", values="Count", hole=.35), use_container_width=True)
+with right:
+    st.subheader("Human vs model distribution")
+    if not stats["bias_data"].empty:
+        bias_plot = stats["bias_data"].reset_index()
+        st.plotly_chart(px.bar(bias_plot, x="Label", y=["Human", "Model"], barmode="group"), use_container_width=True)
+
+st.subheader("Confusion matrix")
+st.plotly_chart(px.imshow(
+    stats["confusion"], text_auto=True, aspect="auto",
+    labels={"x": "Model prediction", "y": "Human reference", "color": "Count"},
+    color_continuous_scale="Blues"
+), use_container_width=True)
+if stats.get("warning"):
+    st.info(stats["warning"])
+
+st.subheader("Error analysis")
+errors_df = filtered[
+    filtered["my_label"].notna() & filtered["model_label"].notna()
+    & filtered["my_label"].ne(filtered["model_label"])
+]
+st.metric("Mismatches", len(errors_df))
+show_cols = [c for c in ["id", "date", "text", "my_label", "model_label", "error_type"] if c in errors_df.columns]
+if show_cols:
+    st.dataframe(errors_df[show_cols], use_container_width=True)
 else:
-    st.success("✅ جميع المؤشرات ضمن الحدود الطبيعية.")
+    st.dataframe(errors_df, use_container_width=True)
 
-# ==========================================
-# 5. المؤشرات (KPIs)
-# ==========================================
-agreement = (df['my_label'] == df['my_label_2']).mean()
-accuracy = (df['my_label'] == df['model_label']).mean()
-kappa_self = cohen_kappa_score(df['my_label'], df['my_label_2'])
-kappa_model = cohen_kappa_score(df['my_label'], df['model_label'])
+if "date" in filtered.columns:
+    temporal_base = filtered.dropna(subset=["date", "my_label", "model_label"]).copy()
+    if not temporal_base.empty:
+        st.subheader("Model accuracy over time")
+        temporal_base["Date"] = temporal_base["date"].dt.floor("D")
+        temporal = temporal_base.assign(correct=temporal_base["my_label"].eq(temporal_base["model_label"])).groupby("Date", as_index=False)["correct"].mean()
+        chart = px.line(temporal, x="Date", y="correct", markers=True)
+        chart.update_yaxes(tickformat=".0%", range=[0, 1], title="Accuracy")
+        st.plotly_chart(chart, use_container_width=True)
 
-col1, col2, col3, col4 = st.columns(4)
-col1.metric("الاتساق الذاتي", f"{agreement:.1%}")
-col2.metric("دقة النموذج", f"{accuracy:.1%}")
-col3.metric("Kappa (ذاتي)", f"{kappa_self:.2f}")
-col4.metric("Kappa (النموذج)", f"{kappa_model:.2f}")
+st.subheader("Statistical quality report")
+a, b = st.columns(2)
+a.metric("95% Wilson CI — lower", f'{stats["ci_low"]:.1%}')
+b.metric("95% Wilson CI — upper", f'{stats["ci_high"]:.1%}')
+st.caption(
+    f'Chi-square p-value: {stats["p_value"]:.4f}. '
+    "This tests association between label distributions; it is not a direct measure of agreement or fairness."
+)
 
-# ==========================================
-# 6. الرسم الدائري
-# ==========================================
-st.subheader("توزيع التصنيفات")
-label_counts = df['my_label'].value_counts().reset_index()
-label_counts.columns = ["التصنيف", "العدد"]
-fig = px.pie(label_counts, names="التصنيف", values="العدد", title="توزيع التصنيفات اليدوية")
-st.plotly_chart(fig, use_container_width=True)
+st.divider()
+st.header("🤖 Live LLM evaluation")
+st.warning("Live API calls are separate from CSV metrics. Do not enter a production secret on a shared machine.")
+api_key = st.text_input("Gemini API key", type="password")
+text_input = st.text_area("Text to classify")
+if st.button("Classify text", disabled=not (api_key and text_input.strip())):
+    with st.spinner("Evaluating text..."):
+        st.write("Result:", classify_with_llm(text_input, api_key))
 
-# ==========================================
-# 7. مصفوفة الالتباس
-# ==========================================
-st.subheader("مصفوفة الالتباس (تصنيفي vs النموذج)")
-labels_list = ['إيجابي', 'سلبي', 'محايد', 'مختلط']
-confusion = pd.crosstab(df['my_label'], df['model_label']).reindex(index=labels_list, columns=labels_list, fill_value=0)
-fig2 = px.imshow(confusion, text_auto=True, labels=dict(x="النموذج", y="تصنيفي", color="العدد"), color_continuous_scale="Blues")
-st.plotly_chart(fig2, use_container_width=True)
-
-# ==========================================
-# 8. البيانات
-# ==========================================
-st.subheader("جميع البيانات")
-st.dataframe(df, use_container_width=True)
-
-# ==========================================
-# 9. تحليل الأخطاء
-# ==========================================
-st.subheader("❌ تحليل الأخطاء")
-errors = df[df['my_label'] != df['model_label']]
-if not errors.empty:
-    st.warning(f"تم العثور على {len(errors)} أخطاء.")
-    st.dataframe(errors[['text', 'my_label', 'model_label', 'error_type']], use_container_width=True)
-else:
-    st.success("🎉 لا توجد أخطاء!")
-
-# ==========================================
-# 10. الاتجاه الزمني
-# ==========================================
-st.subheader("📅 تطور دقة النموذج عبر الزمن")
-daily_acc = df.groupby('date').apply(lambda x: (x['my_label'] == x['model_label']).mean()).reset_index(name='accuracy')
-if len(daily_acc) > 1:
-    fig3 = px.line(daily_acc, x='date', y='accuracy', markers=True, title="Model Accuracy Over Time")
-    fig3.update_yaxes(tickformat='.0%', range=[0, 1])
-    st.plotly_chart(fig3, use_container_width=True)
-else:
-    st.info("نحتاج إلى تاريخين مختلفين على الأقل لعرض الرسم البياني.")
-
-# ==========================================
-# 11. التحليل الإحصائي المتقدم
-# ==========================================
-st.markdown("---")
-st.header("🧮 التحليل الإحصائي المتقدم")
-stats = calculate_statistics(df)
-col_stat1, col_stat2 = st.columns(2)
-with col_stat1:
-    st.subheader("🎯 فترات الثقة (95%)")
-    st.metric("دقة النموذج", f"{stats['accuracy']:.1%}")
-    st.info(f"نحن واثقون بنسبة 95% أن الدقة الحقيقية تقع بين **{stats['ci_low']:.1%}** و **{stats['ci_high']:.1%}**.")
-with col_stat2:
-    st.subheader("⚖️ اختبار التحيز (Chi-Square)")
-    st.metric("P-Value", f"{stats['p_value']:.4f}")
-    if stats['p_value'] < 0.05:
-        st.error("⚠️ النموذج **منحاز إحصائياً**.")
+aspect_text = st.text_area("Text for aspect-based sentiment analysis")
+if st.button("Extract aspects", disabled=not (api_key and aspect_text.strip())):
+    with st.spinner("Extracting aspects..."):
+        result = extract_aspects_with_llm(aspect_text, api_key)
+    if result and "error" in result[0]:
+        st.error(result[0]["error"])
     else:
-        st.success("✅ لا يوجد انحياز إحصائي دال.")
-st.subheader("📊 مقارنة التوزيعات (أنت vs النموذج)")
-fig_bias = px.bar(stats['bias_data'], barmode='group', labels={'value': 'النسبة', 'index': 'التصنيف'}, title="هل يُفرط النموذج في توقع فئة معينة؟")
-st.plotly_chart(fig_bias, use_container_width=True)
+        st.dataframe(pd.DataFrame(result), use_container_width=True)
 
-# ==========================================
-# 12. اتفاق الإنسان-الآلة (محاكاة)
-# ==========================================
-st.markdown("---")
-st.header("🤖 اتفاق الإنسان-الآلة (GPT vs You)")
-st.write("يقارن هذا القسم بين تصنيفك البشري وتصنيف الذكاء الاصطناعي.")
-st.info("ℹ️ يتم عرض نتائج محاكاة لأن مفتاح API غير متوفر حالياً.")
-
-if st.button("🚀 تشغيل المقارنة (محاكاة)"):
-    import random
-    sample_df = df.head(5).copy()
-    labels = ['positive', 'negative', 'neutral', 'mixed']
-    sample_df['llm_label'] = [true_label if random.random() < 0.85 else random.choice(labels) for true_label in sample_df['my_label']]
-    
-    st.success("✅ اكتملت المحاكاة!")
-    st.dataframe(sample_df[['text', 'my_label', 'llm_label']], use_container_width=True)
-    
-    valid_df = sample_df
-    agreement_ai = (valid_df['my_label'] == valid_df['llm_label']).mean()
+st.divider()
+st.header("👥 Peer review simulation")
+st.caption("Synthetic annotators only — these are not real peer-review results.")
+if st.button("Run reproducible peer simulation"):
     try:
-        kappa_ai = cohen_kappa_score(valid_df['my_label'], valid_df['llm_label'])
-    except:
-        kappa_ai = 0.0
-        
-    col1, col2 = st.columns(2)
-    col1.metric("نسبة الاتفاق", f"{agreement_ai:.1%}")
-    col2.metric("Cohen's Kappa", f"{kappa_ai:.2f}")
-# ==========================================
-# 13. مراجعة الأقران
-# ==========================================
-st.markdown("---")
-st.header("👥 نظام مراجعة الأقران (محاكاة)")
-st.caption("ملاحظة: المقيّمون الآخرون محاكاة (Simulated)، وليسوا بشراً حقيقيين، لذا فإن Fleiss' Kappa هنا هو لأغراض العرض فقط.")
-if st.button("👥 تشغيل محاكاة مراجعة الأقران"):
-    sim_df, fleiss_k, reliability, labels = simulate_and_evaluate_peers(df)
-    st.success("✅ اكتملت المحاكاة!")
-    col1, col2 = st.columns(2)
-    col1.metric("Fleiss' Kappa", f"{fleiss_k:.2f}")
-    rel_df = pd.DataFrame(list(reliability.items()), columns=['المُقيّم', 'نسبة الدقة'])
-    st.dataframe(rel_df, use_container_width=True)
-    for annotator, acc in reliability.items():
-        if acc < 0.60:
-            st.error(f"⚠️ المُقيّم **{annotator}** غير موثوق!")
-    st.subheader("📋 عينة من تصنيفات المُقيّمين")
-    st.dataframe(sim_df[['item_id', 'Annotator_1 (You)', 'Annotator_2', 'Annotator_5']].head(), use_container_width=True)
+        sim, fleiss, reliability, _ = simulate_and_evaluate_peers(filtered)
+        st.metric("Fleiss' κ (simulated)", f"{fleiss:.2f}")
+        st.dataframe(pd.DataFrame(reliability.items(), columns=["Annotator", "Agreement with reference"]), use_container_width=True)
+        st.dataframe(sim, use_container_width=True)
+    except (ValueError, KeyError) as exc:
+        st.warning(str(exc))
 
-# ==========================================
-# 14. مقارنة النماذج (McNemar Test)
-# ==========================================
-st.markdown("---")
-st.header("⚔️ مقارنة النماذج (McNemar Test)")
-st.write("يقارن هذا القسم بين أداء نموذجين باستخدام **اختبار McNemar** لمعرفة إن كان الفرق بينهما دالًا إحصائيًا أم مجرد صدفة.")
-if st.button("⚔️ تشغيل مقارنة النماذج"):
-    if 'llm_label' not in df.columns:
-        st.info("ℹ️ لم يتم تشغيل الذكاء الاصطناعي بعد. سيتم محاكاة نموذج ذكاء اصطناعي (دقة 85%) لمقارنته معك.")
-        import random
-        labels_list = ['positive', 'negative', 'neutral', 'mixed']
-        df['llm_label'] = [true_label if random.random() < 0.85 else random.choice(labels_list) for true_label in df['my_label']]
-    bench_results, error = benchmark_models(df, model_a_col='my_label', model_b_col='llm_label')
-    if error:
-        st.warning(error)
-    else:
-        st.success("✅ اكتملت المقارنة!")
-        col1, col2 = st.columns(2)
-        col1.metric("دقة النموذج A (البشري)", f"{bench_results['model_a_acc']:.1%}")
-        col2.metric("دقة النموذج B (المحاكي)", f"{bench_results['model_b_acc']:.1%}")
-        st.metric("P-Value", f"{bench_results['p_value']:.4f}")
-        if bench_results['p_value'] < 0.05:
-            st.success("🎉 الفرق دال إحصائيًا! النموذج B أفضل فعلاً وليس صدفة.")
+st.divider()
+st.header("⚖️ Model comparison")
+st.caption("Compares existing prediction columns against the human reference; no synthetic predictions are generated.")
+prediction_cols = [c for c in ["model_label", "llm_label", "model_b_label"] if c in filtered.columns]
+if len(prediction_cols) >= 2:
+    model_a = st.selectbox("Model A", prediction_cols, index=0)
+    model_b = st.selectbox("Model B", prediction_cols, index=1)
+    if model_a != model_b and st.button("Compare models"):
+        result, error = benchmark_models(filtered, model_a, model_b)
+        if error:
+            st.warning(error)
         else:
-            st.info("🤔 لا يوجد فرق دال إحصائيًا. الفرق قد يكون مجرد صدفة.")
+            x, y, z = st.columns(3)
+            x.metric(model_a, f'{result["model_a_acc"]:.1%}')
+            y.metric(model_b, f'{result["model_b_acc"]:.1%}')
+            z.metric("McNemar p-value", f'{result["p_value"]:.4f}')
+            st.caption(f'Paired comparison sample: {result["sample_size"]} • A-only correct: {result["a_only_correct"]} • B-only correct: {result["b_only_correct"]}')
+else:
+    st.info("Add at least two prediction columns (for example model_label and llm_label) to compare models.")
 
-# ==========================================
-# 15. تحليل الجوانب (ABSA)
-# ==========================================
-st.markdown("---")
-st.header("🎯 تحليل الجوانب (ABSA) - متقدم")
-st.write("يقوم هذا القسم بتفكيك النص إلى جوانب (مثل: الطعام، الخدمة) وتحديد مشاعر كل جانب على حدة.")
-absa_text = st.text_input("أدخل نصاً لتحليله (مثال: Food is good but service is bad):", key="absa_input")
-api_key = st.text_input("أدخل Google API Key هنا (لن يتم تخزينه):", type="password")
-if st.button("🔍 تحليل الجوانب"):
-    if not api_key:
-        st.warning("الرجاء إدخال مفتاح Google API في القسم السابق أولاً.")
-    elif not absa_text:
-        st.warning("الرجاء إدخال نص.")
-    else:
-        with st.spinner("جاري تحليل الجوانب..."):
-            aspects_result = extract_aspects_with_llm(absa_text, api_key)
-            if isinstance(aspects_result, list) and len(aspects_result) > 0 and "error" not in aspects_result[0]:
-                st.success("✅ اكتمل التحليل!")
-                for item in aspects_result:
-                    if "aspect" in item and "sentiment" in item:
-                        if item['sentiment'].lower() == 'positive':
-                            st.success(f"**{item['aspect']}**: {item['sentiment']} ✅")
-                        elif item['sentiment'].lower() == 'negative':
-                            st.error(f"**{item['aspect']}**: {item['sentiment']} ❌")
-                        else:
-                            st.info(f"**{item['aspect']}**: {item['sentiment']} ⚖️")
-            else:
-                st.error(f"حدث خطأ: {aspects_result}")
+st.divider()
+st.header("⬇️ Export")
+st.download_button("Download filtered CSV", filtered.to_csv(index=False).encode("utf-8-sig"),
+                   "qa_filtered_data.csv", "text/csv")
+report = {
+    "sample_size": stats["sample_size"], "accuracy": stats["accuracy"],
+    "confidence_interval_95": [stats["ci_low"], stats["ci_high"]],
+    "human_agreement_sample_size": agreement["sample_size"],
+    "human_agreement": agreement["agreement"], "human_kappa": agreement["kappa"],
+    "model_kappa": float(model_kappa), "chi_square_p_value": stats["p_value"],
+}
+st.download_button("Download metrics JSON", json.dumps(report, ensure_ascii=False, indent=2),
+                   "qa_metrics.json", "application/json")
+with st.expander("View filtered source data"):
+    st.dataframe(filtered, use_container_width=True)

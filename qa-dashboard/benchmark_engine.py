@@ -1,40 +1,44 @@
+"""Compare two existing prediction columns against one human reference."""
 import pandas as pd
 from statsmodels.stats.contingency_tables import mcnemar
-import random
 
-def benchmark_models(df, model_a_col='my_label', model_b_col='llm_label'):
-    ar_to_en = {'إيجابي': 'positive', 'سلبي': 'negative', 'محايد': 'neutral', 'مختلط': 'mixed'}
-    clean_df = df.copy()
-    clean_df[model_a_col] = clean_df[model_a_col].replace(ar_to_en)
-    if model_b_col in clean_df.columns:
-        clean_df[model_b_col] = clean_df[model_b_col].replace(ar_to_en)
-        
-    if model_b_col not in clean_df.columns:
-        return None, "عمود التصنيف الآلي غير موجود."
-        
-    valid_df = clean_df[clean_df[model_b_col].isin(['positive', 'negative', 'neutral', 'mixed'])].copy()
-    if len(valid_df) < 2:
-        return None, "نحتاج إلى عينتين ناجحتين على الأقل."
-        
-    true_labels = valid_df['my_label'].tolist() 
-    
-    # النموذج A: محاكاة ذكاء اصطناعي بدقة 80%
-    model_a_preds = [t if random.random() < 0.80 else random.choice(['positive', 'negative', 'neutral', 'mixed']) for t in true_labels]
-    
-    # النموذج B: محاكاة ذكاء اصطناعي بدقة 90%
-    model_b_preds = [t if random.random() < 0.90 else random.choice(['positive', 'negative', 'neutral', 'mixed']) for t in true_labels]
-            
-    a_correct = [a == t for a, t in zip(model_a_preds, true_labels)]
-    b_correct = [b == t for b, t in zip(model_b_preds, true_labels)]
-    
-    table = [[sum(a and b for a, b in zip(a_correct, b_correct)), sum(a and not b for a, b in zip(a_correct, b_correct))],
-             [sum(not a and b for a, b in zip(a_correct, b_correct)), sum(not a and not b for a, b in zip(a_correct, b_correct))]]
-             
-    result = mcnemar(table, exact=True)
-    
+
+def benchmark_models(df, model_a_col="model_label", model_b_col="llm_label", truth_col="my_label"):
+    required = {truth_col, model_a_col, model_b_col}
+    if not isinstance(df, pd.DataFrame):
+        return None, "يجب إدخال جدول بيانات صالح."
+    missing = required - set(df.columns)
+    if missing:
+        return None, "الأعمدة المطلوبة غير موجودة: " + ", ".join(sorted(missing))
+    if model_a_col == model_b_col:
+        return None, "اختر عمودين مختلفين للنموذجين."
+
+    clean = df[[truth_col, model_a_col, model_b_col]].dropna()
+    if len(clean) < 2:
+        return None, "نحتاج إلى عينتين صالحتين على الأقل للمقارنة."
+
+    a_correct = clean[model_a_col].eq(clean[truth_col])
+    b_correct = clean[model_b_col].eq(clean[truth_col])
+    both = int((a_correct & b_correct).sum())
+    a_only = int((a_correct & ~b_correct).sum())
+    b_only = int((~a_correct & b_correct).sum())
+    neither = int((~a_correct & ~b_correct).sum())
+
+    # McNemar's test uses the discordant pairs (a_only and b_only).
+    table = [[both, a_only], [b_only, neither]]
+    test = mcnemar(table, exact=True)
     return {
-        'model_a_acc': sum(a_correct)/len(true_labels),
-        'model_b_acc': sum(b_correct)/len(true_labels),
-        'p_value': result.pvalue,
-        'table': table
+        "sample_size": len(clean),
+        "model_a_acc": float(a_correct.mean()),
+        "model_b_acc": float(b_correct.mean()),
+        "model_a_correct": int(a_correct.sum()),
+        "model_b_correct": int(b_correct.sum()),
+        "a_only_correct": a_only,
+        "b_only_correct": b_only,
+        "both_correct": both,
+        "both_wrong": neither,
+        "p_value": float(test.pvalue),
+        "table": table,
+        "model_a_name": model_a_col,
+        "model_b_name": model_b_col,
     }, None
